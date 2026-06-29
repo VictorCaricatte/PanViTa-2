@@ -146,7 +146,7 @@ class DatabaseManager:
         
         if "vfdb_core.fasta" not in os.listdir(self.dbpath):
             print("\nDownloading VFDB database...")
-            vfdb = FileHandler.safe_download("http://www.mgc.ac.cn/VFs/Down/VFDB_setA_pro.fas.gz")
+            vfdb = FileHandler.safe_download("https://www.mgc.ac.cn/VFs/Down/VFDB_setA_pro.fas.gz")
 
             # Remove existing file if it exists
             if os.path.exists("vfdb_core.fasta.gz"):
