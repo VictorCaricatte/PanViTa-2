@@ -2,18 +2,36 @@
 # Description: NCBI Download handler
 
 import os
-import sys
-import re
 import random
+import re
+import shutil
 import string
 import time
-import shutil
-from utils import FileHandler
+
+from .cli import get_options
+from .logger import get_logger
+from .runner import ToolExecutionError, format_command, run_command
+from .utils import DownloadError, FileHandler
+
+LOGGER = get_logger("ncbi")
+
+MAX_ATTEMPTS = 5
+
+#: Errors that justify retrying a download instead of aborting the run.
+_RECOVERABLE = (DownloadError, OSError, ValueError, IndexError)
+
 
 class NCBIDownloader:
-    def __init__(self, strain_dict):
+    def __init__(self, strain_dict, options=None):
         self.dic = strain_dict
         self.erro = []
+        self.options = options or get_options()
+
+    def _locus_tag(self, genus, species, strain):
+        """Build the locus tag prefix used for the downloaded genome."""
+        if self.options.strain_locus_tag:
+            return strain
+        return genus[0] + species + "_" + strain
 
     def get_ncbi_gbf(self):
         """Download GenBank files from NCBI"""
@@ -21,211 +39,237 @@ class NCBIDownloader:
         attempts = []
         removal = []
         all_strains = []
-        
+
         for i in self.dic.keys():
             if isinstance(self.dic[i][1], str):
                 ftp = self.dic[i][1]
-                file = "/" + ftp[:: -1].split("/")[0][:: -1] + "_genomic.gbff.gz"
-                ftp = ftp + file
             elif isinstance(self.dic[i][2], str):
                 ftp = self.dic[i][2]
-                file = "/" + ftp[:: -1].split("/")[0][:: -1] + "_genomic.gbff.gz"
-                ftp = ftp + file
             else:
-                erro_string = f"ERROR: It wasn't possible to download the file {str(i)}.\nIt doesn't have a FTP accession.\nPlease check the log file.\n"
+                erro_string = (
+                    f"ERROR: It wasn't possible to download the file {str(i)}.\n"
+                    "It doesn't have a FTP accession.\nPlease check the log file.\n"
+                )
                 self.erro.append(erro_string)
-                print(erro_string)
+                LOGGER.error(erro_string)
                 continue
-                
+
+            file = "/" + ftp[::-1].split("/")[0][::-1] + "_genomic.gbff.gz"
+            ftp = ftp + file
+
             genus = self.dic[i][0].split(" ")[0]
             species = self.dic[i][0].split(" ")[1]
             strain = re.sub(r"((?![\.A-z0-9_-]).)", "_", str(self.dic[i][3]))
-            
-            if "-s" in sys.argv:
-                ltag = strain
-            else:
-                ltag = genus[0] + species + "_" + strain
-                
-            # FIX: Adicionando 'i' (a chave do dicionário) na tupla para não perder a referência
+            ltag = self._locus_tag(genus, species, strain)
+
             attempts.append((ftp, species, genus, strain, ltag, i))
-            
+
         indic = 0
         while len(attempts) != 0:
-            current_attempt = attempts[0]
-            ftp_url, species, genus, strain, ltag, dict_key = current_attempt
-            
+            ftp_url, species, genus, strain, ltag, dict_key = attempts[0]
+
             try:
-                print(f"Strain {strain}: attempt {indic + 1}\n{ftp_url}")
+                LOGGER.info("Strain %s: attempt %s\n%s", strain, indic + 1, ftp_url)
                 file = FileHandler.safe_download(ftp_url)
-                print("\n")
                 newfile = re.sub(r"((?![\.A-z0-9_-]).)", "_", str(file))
-                os.rename(file, newfile)
+                os.replace(file, newfile)
                 removal.append(newfile)
                 file = newfile
                 FileHandler.extract_gz_file(file)
                 file = file.replace(".gz", "")
-                
-                # FIX: Usando dict_key para atualizar o dicionário corretamente
+
                 self.dic[dict_key] = (self.dic[dict_key][0], file)
-                
+
+                if ltag not in all_strains:
+                    temp_string = ltag
+                    all_strains.append(ltag)
+                else:
+                    suffix = ''.join(
+                        random.choices(string.ascii_uppercase + string.digits, k=5)
+                    )
+                    temp_string = f"{ltag}_dup_{suffix}"
+
                 try:
-                    if ltag not in all_strains:
-                        temp_string = ltag
-                        os.rename(file, ltag + ".gbf")
-                        all_strains.append(ltag)
-                    else:
-                        temp_string = f"{ltag}_dup_{''.join(random.choices(string.ascii_uppercase + string.digits, k=5))}"
-                        os.rename(file, f"{temp_string}.gbf")
-                except BaseException:
+                    os.replace(file, f"{temp_string}.gbf")
+                except OSError:
+                    # Windows sometimes keeps the extracted file locked briefly.
                     time.sleep(3)
-                    if ltag not in all_strains:
-                        temp_string = ltag
-                        os.rename(file, ltag + ".gbf")
-                        all_strains.append(ltag)
-                    else:
-                        temp_string = f"{ltag}_dup_{''.join(random.choices(string.ascii_uppercase + string.digits, k=5))}"
-                        os.rename(file, f"{temp_string}.gbf")
-                        
+                    os.replace(file, f"{temp_string}.gbf")
+
                 gbff.append(f"./{temp_string}.gbf")
                 attempts.pop(0)
                 indic = 0
-            except BaseException:
-                indic = indic + 1
-                if indic > 4:
+            except _RECOVERABLE as exc:
+                LOGGER.warning("Download of %s failed: %s", strain, exc)
+                indic += 1
+                if indic > MAX_ATTEMPTS - 1:
                     attempts.pop(0)
-                    erro_string = f"ERROR: It wasn't possible to download the GenBank file for the strain {strain} even after 5 attempts.\nPlease check the internet connection, the log and input files.\n"
+                    erro_string = (
+                        "ERROR: It wasn't possible to download the GenBank file for "
+                        f"the strain {strain} even after {MAX_ATTEMPTS} attempts.\n"
+                        "Please check the internet connection, the log and input files.\n"
+                    )
                     self.erro.append(erro_string)
-                    print(erro_string)
+                    LOGGER.error(erro_string)
                     indic = 0
-                    continue
-                else:
-                    continue
-                    
+                continue
+
         for temp_file in os.listdir("."):
-            if temp_file.endswith(".tmp"):
-                os.remove(temp_file)
-            elif temp_file in removal:
-                os.remove(temp_file)
-                
+            if temp_file.endswith(".tmp") or temp_file in removal:
+                try:
+                    os.remove(temp_file)
+                except OSError as exc:
+                    LOGGER.debug("Could not remove %s: %s", temp_file, exc)
+
         return gbff
+
+    def _resolve_prokka(self):
+        """Return the PROKKA executable given on the command line or on PATH."""
+        if self.options.prokka:
+            return self.options.prokka
+        return shutil.which("prokka")
+
+    @staticmethod
+    def _prokka_command(prokka_path, species, genus, strain, fasta, ltag):
+        return [
+            prokka_path,
+            "--addgenes",
+            "--force",
+            "--species", species,
+            "--genus", genus,
+            "--strain", strain,
+            fasta,
+            "--prefix", ltag,
+            "--outdir", ltag,
+            "--locustag", ltag,
+        ]
 
     def get_ncbi_fna(self):
         """Download FASTA files from NCBI and optionally annotate with PROKKA"""
-        
-        # PROKKA Executable Lookup / Argument Parse
-        prokka_path = None
-        if "--prokka" in sys.argv:
-            try:
-                idx = sys.argv.index("--prokka")
-                if idx + 1 < len(sys.argv) and not sys.argv[idx+1].startswith("-"):
-                    prokka_path = sys.argv[idx+1]
-            except ValueError:
-                pass
-        
-        if not prokka_path:
-            prokka_path = shutil.which("prokka")
-            
+        prokka_path = self._resolve_prokka()
+
         pkgbf = []
-        pk = []
+        commands = []
         all_strains = []
-        
+
         for i in self.dic.keys():
             attempts = 1
             while True:
                 genus = self.dic[i][0].split(" ")[0]
                 species = self.dic[i][0].split(" ")[1]
                 strain = re.sub(r"((?![\.A-z0-9_-]).)", "_", str(self.dic[i][3]))
-                
+
                 if strain not in all_strains:
                     all_strains.append(strain)
                 else:
-                    strain = f"{strain}_dup_{''.join(random.choices(string.ascii_uppercase + string.digits, k=5))}"
-                    
-                if "-s" in sys.argv:
+                    suffix = ''.join(
+                        random.choices(string.ascii_uppercase + string.digits, k=5)
+                    )
+                    strain = f"{strain}_dup_{suffix}"
+
+                if self.options.strain_locus_tag:
                     new_file = strain
                 else:
                     new_file = genus[0] + species + "_" + strain
-                    
+
                 if f"{new_file}.fna" in os.listdir():
                     file = new_file + ".fna"
                     ltag = genus[0] + species[0] + "_" + strain
-                    temp = "./" + ltag + "/" + strain + ".gbf"
-                    pkgbf.append(temp)
-                    if prokka_path:
-                        cmd = (
-                            f"{prokka_path} --addgenes --force --species {species} --genus {genus} "
-                            f"--strain {strain} {file} --prefix {ltag} --outdir {ltag} "
-                            f"--locustag {ltag}")
-                        if ltag not in os.listdir():
-                            pk.append(cmd)
-                    print(f"Skipping file {new_file}.fna. File already exists.\n")
+                    pkgbf.append("./" + ltag + "/" + strain + ".gbf")
+                    if prokka_path and ltag not in os.listdir():
+                        commands.append(
+                            self._prokka_command(
+                                prokka_path, species, genus, strain, file, ltag
+                            )
+                        )
+                    LOGGER.info(
+                        "Skipping file %s.fna. File already exists.\n", new_file
+                    )
                     break
-                    
+
                 try:
                     if isinstance(self.dic[i][1], str):
                         ftp = self.dic[i][1]
-                        file = "/" + ftp[:: -1].split("/")[0][:: -1] + "_genomic.fna.gz"
-                        ftp = ftp + file
-                        print("Strain", self.dic[i][3], f"Attempt: {attempts}", "\n", ftp)
                     elif isinstance(self.dic[i][2], str):
                         ftp = self.dic[i][2]
-                        file = "/" + ftp[:: -1].split("/")[0][:: -1] + "_genomic.fna.gz"
-                        ftp = ftp + file
-                        print("Strain", self.dic[i][3], f"Attempt: {attempts}", "\n", ftp)
                     else:
-                        erro_string = "ERROR: It wasn't possible to download the file " + str(i) + ".\nPlease check the log file.\n"
+                        erro_string = (
+                            "ERROR: It wasn't possible to download the file "
+                            + str(i)
+                            + ".\nPlease check the log file.\n"
+                        )
                         self.erro.append(erro_string)
-                        print(erro_string)
+                        LOGGER.error(erro_string)
                         break
-                        
+
+                    ftp = ftp + "/" + ftp[::-1].split("/")[0][::-1] + "_genomic.fna.gz"
+                    LOGGER.info(
+                        "Strain %s Attempt: %s\n%s", self.dic[i][3], attempts, ftp
+                    )
+
                     file = FileHandler.safe_download(ftp)
-                    print("\n")
                     FileHandler.extract_gz_file(file)
                     file = file.replace(".gz", "")
                     self.dic[i] = (self.dic[i][0], file)
-                    
+
                     try:
-                        # FIX: Removido "file =" antes do os.rename
-                        os.rename(file, new_file + ".fna")
-                    except BaseException:
+                        os.replace(file, new_file + ".fna")
+                    except OSError:
                         time.sleep(1)
-                        os.rename(file, new_file + ".fna")
-                        
+                        os.replace(file, new_file + ".fna")
+
                     file = new_file + ".fna"
                     ltag = genus[0] + species[0] + "_" + strain
-                    temp = "./" + ltag + "/" + strain + ".gbf"
-                    pkgbf.append(temp)
-                    if prokka_path:
-                        cmd = (
-                            f"{prokka_path} --addgenes --force --species {species} --genus {genus} "
-                            f"--strain {strain} {file} --prefix {ltag} --outdir {ltag} "
-                            f"--locustag {ltag}")
-                        if ltag not in os.listdir():
-                            pk.append(cmd)
+                    pkgbf.append("./" + ltag + "/" + strain + ".gbf")
+                    if prokka_path and ltag not in os.listdir():
+                        commands.append(
+                            self._prokka_command(
+                                prokka_path, species, genus, strain, file, ltag
+                            )
+                        )
                     break
-                except BaseException:
-                    if attempts < 5:
-                        attempts = attempts + 1
+                except _RECOVERABLE as exc:
+                    LOGGER.warning(
+                        "Download of %s failed: %s", self.dic[i][3], exc
+                    )
+                    if attempts < MAX_ATTEMPTS:
+                        attempts += 1
                     else:
-                        erro_string = f"ERROR: It wasn't possible to download the Fasta file for the strain {self.dic[i][3]} even after 5 attempts.\nPlease check the internet connection, the log and input files.\n"
-                        print(erro_string)
+                        erro_string = (
+                            "ERROR: It wasn't possible to download the Fasta file for "
+                            f"the strain {self.dic[i][3]} even after {MAX_ATTEMPTS} "
+                            "attempts.\nPlease check the internet connection, the log "
+                            "and input files.\n"
+                        )
+                        LOGGER.error(erro_string)
                         self.erro.append(erro_string)
                         break
-                        
-        uscript = open("PROKKA.sh", "w")
-        for cmd in pk:
-            uscript.write(cmd + "\n")
-        uscript.close()
-        
-        if "-a" in sys.argv:
-            if isinstance(prokka_path, str) and prokka_path != "":
-                for cmd in pk:
-                    print(cmd)
-                    os.system(cmd)
+
+        # Keep the reproducible annotation script, even when PROKKA is missing.
+        with open("PROKKA.sh", "w") as script:
+            for command in commands:
+                script.write(format_command(command) + "\n")
+
+        if self.options.annotate:
+            if prokka_path:
+                for command in commands:
+                    LOGGER.info(format_command(command))
+                    try:
+                        run_command(command, description="prokka")
+                    except ToolExecutionError as exc:
+                        erro_string = f"PROKKA failed: {exc}\n"
+                        LOGGER.error(erro_string)
+                        self.erro.append(erro_string)
             else:
-                erro_string = "Sorry but we didn't find PROKKA in your computer.\nBe sure that the installation was performed well or provide its path using --prokka <path>.\nThe annotation will not occur.\nIf you install PROKKA some day, you can use a script we made specially for you!\n"
-                print(erro_string)
+                erro_string = (
+                    "Sorry but we didn't find PROKKA in your computer.\n"
+                    "Be sure that the installation was performed well or provide its "
+                    "path using --prokka <path>.\nThe annotation will not occur.\n"
+                    "If you install PROKKA some day, you can use a script we made "
+                    "specially for you!\n"
+                )
+                LOGGER.error(erro_string)
                 self.erro.append(erro_string)
                 pkgbf = [""]
-                
+
         return pkgbf
