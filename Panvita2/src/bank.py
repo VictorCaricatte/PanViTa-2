@@ -1,12 +1,24 @@
 # File: bank.py
-# Description: Database management (download and indexing)
+# Description: Database management (download, validation and indexing)
 
 import os
-import shutil
-import zipfile
 import re
-from config import PanViTaConfig
-from utils import FileHandler
+import shutil
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+from . import db_sources
+
+from .config import PanViTaConfig
+from .logger import get_logger
+from .runner import ToolExecutionError, executable_available, run_command
+from .utils import DownloadError, FileHandler
+
+LOGGER = get_logger("databases")
+
+#: Database downloads are I/O bound, so a handful of parallel transfers turns the
+#: first run (or an -update) from minutes of waiting into one round trip.
+MAX_DOWNLOAD_WORKERS = 6
+
 
 class DatabaseManager:
     def __init__(self, dppath):
@@ -15,41 +27,64 @@ class DatabaseManager:
         self.dppath = dppath
         self.dbpath = self._get_database_path()
 
+    # Paths and helpers
+
     def _get_database_path(self):
         """Get or create the database path"""
         if os.path.exists(self.config_file):
-            with open(self.config_file, "rt") as file:
+            with open(self.config_file) as file:
                 dbpath = file.readline().strip()
         else:
             dbpath = os.path.join(os.getcwd(), "DB")
             with open(self.config_file, "w") as file:
                 file.write(dbpath)
-        
-        # Ensure the directory exists
-        parent_dir = os.path.dirname(dbpath.rstrip("/"))
-        if "DB" not in os.listdir(parent_dir):
+
+        # The directory name comes from the configuration file and is not
+        # necessarily called "DB": check the real path instead of looking for a
+        # hardcoded name inside the parent directory.
+        if not os.path.isdir(dbpath):
+            LOGGER.info("Creating the database directory: %s", dbpath)
             os.makedirs(dbpath, exist_ok=True)
-            
+
         return dbpath
+
+    def _tool_path(self, name):
+        """Absolute path of a bundled BLAST+/DIAMOND executable."""
+        executable = f"{name}.exe" if PanViTaConfig.is_windows() else name
+        return os.path.join(self.dppath, executable)
+
+    def _diamond_executable(self, provided=None):
+        """Resolve the DIAMOND executable.
+
+        ``check_databases`` used to receive whatever aligner the user selected,
+        so running with ``-blast`` ended up calling ``blastp makedb``. Only a
+        path that really points to DIAMOND is accepted here.
+        """
+        if provided and "diamond" in os.path.basename(str(provided)).lower():
+            return provided
+        return self._tool_path("diamond")
 
     def _fix_fasta_headers(self, filepath):
         """Fix split headers in downloaded FASTA files to prevent alignment errors"""
         if not os.path.exists(filepath):
             return
-            
-        print(f"Checking and fixing possible broken headers in {os.path.basename(filepath)}...")
-        with open(filepath, 'r', encoding='utf-8', errors='replace') as infile:
+
+        LOGGER.debug(
+            "Checking and fixing possible broken headers in %s...",
+            os.path.basename(filepath),
+        )
+        with open(filepath, encoding='utf-8', errors='replace') as infile:
             lines = infile.readlines()
-            
+
         with open(filepath, 'w', encoding='utf-8') as outfile:
             header = ""
             sequence = []
-            
+
             for line in lines:
                 line = line.strip()
                 if not line:
                     continue
-                    
+
                 if line.startswith(">"):
                     if header:
                         outfile.write(header + "\n")
@@ -61,355 +96,250 @@ class DatabaseManager:
                         header += " " + line
                     else:
                         sequence.append(line)
-                        
+
             if header:
                 outfile.write(header + "\n")
                 outfile.write("\n".join(sequence) + "\n")
 
-    def check_databases(self, diamond_exe, custom_db_path=None):
-        """Check and download all required databases"""
-        print("\nChecking your databases...")
-        
-        # BacMet database
-        self._check_bacmet(diamond_exe)
-        
-        # VFDB database
-        self._check_vfdb(diamond_exe)
-        
-        # CARD database
-        self._check_card(diamond_exe)
-        
-        # Coordinates file
-        self._check_latlon()
-        
-        # MEGARes database
-        self._check_megares(diamond_exe)
+    # Public entry point
 
-        # ResFinder database
-        self._check_resfinder(diamond_exe)
-        
-        # ARG-ANNOT database
-        self._check_argannot(diamond_exe)
-        
-        # Victors database
-        self._check_victors(diamond_exe)
-        
-        # Custom database
+    def check_databases(self, diamond_exe=None, custom_db_path=None, max_workers=None,
+                        build_blast_indexes=True):
+        """Check, download and index every reference database.
+
+        Downloads run in parallel (they are independent I/O), indexing runs
+        sequentially afterwards because it is CPU bound and every index writes
+        into the same directory.
+        """
+        LOGGER.info("\nChecking your databases...")
+        diamond_exe = self._diamond_executable(diamond_exe)
+
+        self._download_missing_files(max_workers=max_workers)
+
+        if not build_blast_indexes:
+            LOGGER.info(
+                "Only the DIAMOND indexes will be built (BLAST+ is not in use)."
+            )
+
+        for spec in db_sources.ALL_DATABASES:
+            try:
+                self._build_indexes(spec, diamond_exe, build_blast_indexes)
+            except (ToolExecutionError, OSError) as exc:
+                LOGGER.error("%s could not be indexed: %s", spec.name, exc)
+
         if custom_db_path:
             self._check_custom(diamond_exe, custom_db_path)
-        
+
         return self.dbpath
 
-    def _check_bacmet(self, diamond_exe):
-        """Check and download BacMet database if needed"""
-        makeblastdb_exe = os.path.join(self.dppath, "makeblastdb.exe" if PanViTaConfig.is_windows() else "makeblastdb")
-        
-        # Check for both the FASTA and the MAPPING file
-        if ("bacmet_2.fasta" not in os.listdir(self.dbpath)) or ("bacmet_2.txt" not in os.listdir(self.dbpath)):
-            print("\nDownloading BacMet database...")
-            # We use the Experimentally Confirmed (EXP) database for better accuracy
-            bacmet = FileHandler.safe_download(
-                "http://bacmet.biomedicine.gu.se/download/BacMet2_EXP_database.fasta")
-            os.rename(bacmet, os.path.join(self.dbpath, "bacmet_2.fasta"))
-            print("")
-            
-            # Create DIAMOND index
-            os.system(
-                f"{diamond_exe} makedb --in {os.path.join(self.dbpath, 'bacmet_2.fasta')} "
-                f"-d {os.path.join(self.dbpath, 'bacmet_2')} --quiet")
-            
-            print("\nDownloading BacMet annotation file...")
-            # Downloading the corresponding mapping file
-            bacmet_an = FileHandler.safe_download(
-                "http://bacmet.biomedicine.gu.se/download/BacMet2_EXP.753.mapping.txt")
-            os.rename(bacmet_an, os.path.join(self.dbpath, "bacmet_2.txt"))
+    # Generic download / index logic
 
-        # Check if BacMet DIAMOND index exists
-        if ("bacmet_2.fasta" in os.listdir(self.dbpath) and 
-            "bacmet_2.dmnd" not in os.listdir(self.dbpath)):
-            print("\nCreating BacMet DIAMOND index...")
-            os.system(
-                f"{diamond_exe} makedb --in {os.path.join(self.dbpath, 'bacmet_2.fasta')} "
-                f"-d {os.path.join(self.dbpath, 'bacmet_2')} --quiet")
+    def _pending_downloads(self):
+        """[(label, DatabaseFile)] for every file that is not on disk yet."""
+        pending = []
+        for spec in db_sources.ALL_DATABASES:
+            for database_file in spec.files:
+                destination = os.path.join(self.dbpath, database_file.filename)
+                if not os.path.exists(destination) or os.path.getsize(destination) == 0:
+                    pending.append((spec.name, database_file))
 
-        # Check if BacMet BLAST index exists
-        if ("bacmet_2.fasta" in os.listdir(self.dbpath) and 
-            not any(f.startswith("bacmet_2.p") for f in os.listdir(self.dbpath))):
-            print("\nCreating BacMet BLAST index...")
-            os.system(
-                f"{makeblastdb_exe} -in {os.path.join(self.dbpath, 'bacmet_2.fasta')} "
-                f"-dbtype prot -out {os.path.join(self.dbpath, 'bacmet_2')}")
+        # Coordinates file used by the metadata plots
+        latlon = os.path.join(self.dbpath, db_sources.LATLON.filename)
+        if not os.path.exists(latlon):
+            pending.append(("Coordinates", db_sources.LATLON))
+        return pending
 
-    def _check_vfdb(self, diamond_exe):
-        """Check and download VFDB database if needed"""
-        makeblastdb_exe = os.path.join(self.dppath, "makeblastdb.exe" if PanViTaConfig.is_windows() else "makeblastdb")
-        
-        if "vfdb_core.fasta" not in os.listdir(self.dbpath):
-            print("\nDownloading VFDB database...")
-            vfdb = FileHandler.safe_download("https://www.mgc.ac.cn/VFs/Down/VFDB_setA_pro.fas.gz")
+    def _download_missing_files(self, max_workers=None):
+        """Download every missing database file concurrently."""
+        pending = self._pending_downloads()
+        if not pending:
+            LOGGER.info("All databases are already present.")
+            return []
 
-            # Remove existing file if it exists
-            if os.path.exists("vfdb_core.fasta.gz"):
-                os.remove("vfdb_core.fasta.gz")
+        workers = max_workers or min(MAX_DOWNLOAD_WORKERS, len(pending))
+        LOGGER.info(
+            "Downloading %s missing database file(s) with %s parallel transfer(s)...",
+            len(pending), workers,
+        )
 
-            os.rename(vfdb, "vfdb_core.fasta.gz")
-            FileHandler.extract_gz_file("vfdb_core.fasta.gz", "vfdb_core.fasta")
-            os.rename("vfdb_core.fasta", os.path.join(self.dbpath, "vfdb_core.fasta"))
+        failures = []
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = {
+                executor.submit(self._ensure_file, database_file, label): (label, database_file)
+                for label, database_file in pending
+            }
+            for future in as_completed(futures):
+                label, database_file = futures[future]
+                try:
+                    future.result()
+                except (DownloadError, OSError) as exc:
+                    failures.append((label, database_file.filename, exc))
+                    LOGGER.error(
+                        "%s (%s) is not usable: %s", label, database_file.filename, exc
+                    )
 
-            # Remove temporary .gz file after extraction
-            if os.path.exists("vfdb_core.fasta.gz"):
-                os.remove("vfdb_core.fasta.gz")
+        LOGGER.info(
+            "Database downloads finished: %s succeeded, %s failed.",
+            len(pending) - len(failures), len(failures),
+        )
+        return failures
 
-            print("")
-            os.system(
-                f"{diamond_exe} makedb --in {os.path.join(self.dbpath, 'vfdb_core.fasta')} "
-                f"-d {os.path.join(self.dbpath, 'vfdb_core')} --quiet")
+    def _build_indexes(self, spec, diamond_exe, build_blast_indexes=True):
+        """Build the DIAMOND/BLAST indexes of one database, when its FASTA exists."""
+        index_fasta = os.path.join(self.dbpath, spec.index_fasta)
+        if os.path.exists(index_fasta):
+            self._ensure_indexes(
+                spec.index_base, index_fasta, spec.db_type, diamond_exe, spec.name,
+                build_blast_indexes,
+            )
 
-        # Check if VFDB DIAMOND index exists
-        if ("vfdb_core.fasta" in os.listdir(self.dbpath) and 
-            "vfdb_core.dmnd" not in os.listdir(self.dbpath)):
-            print("\nCreating VFDB DIAMOND index...")
-            os.system(
-                f"{diamond_exe} makedb --in {os.path.join(self.dbpath, 'vfdb_core.fasta')} "
-                f"-d {os.path.join(self.dbpath, 'vfdb_core')} --quiet")
+        for extra in spec.extra_indexes:
+            extra_fasta = os.path.join(self.dbpath, extra.fasta)
+            if os.path.exists(extra_fasta):
+                self._ensure_indexes(
+                    extra.index_base, extra_fasta, extra.db_type, diamond_exe,
+                    spec.name, build_blast_indexes,
+                )
 
-        # Check if VFDB BLAST index exists
-        if ("vfdb_core.fasta" in os.listdir(self.dbpath) and 
-            not any(f.startswith("vfdb_core.p") for f in os.listdir(self.dbpath))):
-            print("\nCreating VFDB BLAST index...")
-            os.system(
-                f"{makeblastdb_exe} -in {os.path.join(self.dbpath, 'vfdb_core.fasta')} "
-                f"-dbtype prot -out {os.path.join(self.dbpath, 'vfdb_core')}")
+    def _ensure_database(self, spec, diamond_exe):
+        """Download the files of ``spec`` when missing and (re)build its indexes."""
+        for database_file in spec.files:
+            self._ensure_file(database_file, database_name=spec.name)
+        self._build_indexes(spec, diamond_exe)
 
-    def _check_card(self, diamond_exe):
-        """Check and download CARD database if needed"""
-        makeblastdb_exe = os.path.join(self.dppath, "makeblastdb.exe" if PanViTaConfig.is_windows() else "makeblastdb")
-        
-        if "card_protein_homolog_model.fasta" not in os.listdir(self.dbpath):
-            current_files = os.listdir()
-            print("\nDownloading CARD database...")
-            card = FileHandler.safe_download("https://card.mcmaster.ca/latest/data")
-            FileHandler.extract_tar_file(card)
-            os.rename("protein_fasta_protein_homolog_model.fasta",
-                      os.path.join(self.dbpath, "card_protein_homolog_model.fasta"))
-            os.rename("aro_index.tsv", os.path.join(self.dbpath, "aro_index.tsv"))
-            FileHandler.clean_up_files(current_files)
-            print("")
-            os.system(
-                f"{diamond_exe} makedb --in {os.path.join(self.dbpath, 'card_protein_homolog_model.fasta')} "
-                f"-d {os.path.join(self.dbpath, 'card_protein_homolog_model')} --quiet")
+    def _ensure_file(self, database_file, database_name=None):
+        """Download one :class:`db_sources.DatabaseFile` if it is not present."""
+        destination = os.path.join(self.dbpath, database_file.filename)
+        if os.path.exists(destination) and os.path.getsize(destination) > 0:
+            return destination
 
-        # Check if CARD DIAMOND index exists
-        if ("card_protein_homolog_model.fasta" in os.listdir(self.dbpath) and 
-            "card_protein_homolog_model.dmnd" not in os.listdir(self.dbpath)):
-            print("\nCreating CARD DIAMOND index...")
-            os.system(
-                f"{diamond_exe} makedb --in {os.path.join(self.dbpath, 'card_protein_homolog_model.fasta')} "
-                f"-d {os.path.join(self.dbpath, 'card_protein_homolog_model')} --quiet")
+        label = database_name or database_file.filename
+        LOGGER.info("\nDownloading %s (%s)...", label, database_file.filename)
 
-        # Check if CARD BLAST index exists
-        if ("card_protein_homolog_model.fasta" in os.listdir(self.dbpath) and 
-            not any(f.startswith("card_protein_homolog_model.p") for f in os.listdir(self.dbpath))):
-            print("\nCreating CARD BLAST index...")
-            os.system(
-                f"{makeblastdb_exe} -in {os.path.join(self.dbpath, 'card_protein_homolog_model.fasta')} "
-                f"-dbtype prot -out {os.path.join(self.dbpath, 'card_protein_homolog_model')}")
-
-    def _check_latlon(self):
-        """Check and download coordinates file if needed"""
-        if "latlon.csv" not in os.listdir(self.dbpath):
-            print("\nDownloading coordinates keys file...")
-            latlon = FileHandler.safe_download(
-                "https://raw.githubusercontent.com/dlnrodrigues/panvita/dlnrodrigues-Supplementary/latlon.csv")
-            os.rename(latlon, os.path.join(self.dbpath, "latlon.csv"))
-            print("")
-
-    def _check_megares(self, diamond_exe):
-        """Check and download MEGARes database if needed"""
-        makeblastdb_exe = os.path.join(self.dppath, "makeblastdb.exe" if PanViTaConfig.is_windows() else "makeblastdb")
-        
-        if "megares_v3.fasta" not in os.listdir(self.dbpath):
-            print("\nDownloading MEGARes v3.00 database...")
-            current_files = os.listdir()
-            
-            # Try to download the main database file directly first
+        failures = []
+        for source in database_file.sources:
+            temporary = destination + ".part"
             try:
-                print("Attempting direct download of main database file...")
-                megares_file = FileHandler.safe_download("https://www.meglab.org/downloads/megares_v3.00/megares_database_v3.00.fasta")
-                os.rename(megares_file, os.path.join(self.dbpath, "megares_v3.fasta"))
-                print("Direct download successful!")
-                
-            except Exception as e:
-                print(f"Direct download failed: {e}")
-                print("Trying ZIP download...")
-                
-                megares_zip = FileHandler.safe_download("https://www.meglab.org/downloads/megares_v3.00.zip")
-                
-                # Extract the zip file
-                with zipfile.ZipFile(megares_zip, 'r') as zip_ref:
-                    zip_ref.extractall('.')
-                
-                # Find the main database file
-                megares_main_file = None
-                for item in os.listdir('.'):
-                    if item.endswith('.fasta'):
-                        if 'database' in item.lower() or 'megares_v3' in item.lower():
-                            megares_main_file = item
-                            break
-                
-                # If no main database file found, use the first .fasta file
-                if megares_main_file is None:
-                    for item in os.listdir('.'):
-                        if item.endswith('.fasta'):
-                            megares_main_file = item
-                            break
-                
-                if megares_main_file:
-                    os.rename(megares_main_file, os.path.join(self.dbpath, "megares_v3.fasta"))
-                    print(f"Using MEGARes file: {megares_main_file}")
+                downloaded = FileHandler.safe_download(
+                    source.url,
+                    filename=temporary,
+                    compression=source.compression,
+                )
+                FileHandler.validate_file(
+                    downloaded,
+                    min_bytes=database_file.min_bytes,
+                    expected_prefix=database_file.expected_prefix,
+                )
+                os.replace(downloaded, destination)
+
+                if database_file.fix_headers:
+                    self._fix_fasta_headers(destination)
+
+                LOGGER.info("%s ready: %s", label, database_file.filename)
+                return destination
+            except (DownloadError, OSError) as exc:
+                failures.append(f"{source.url} -> {exc}")
+                LOGGER.warning("Source failed: %s", exc)
+                for leftover in (temporary, temporary + ".gz"):
+                    if os.path.exists(leftover):
+                        try:
+                            os.remove(leftover)
+                        except OSError:
+                            pass
+
+        raise DownloadError(
+            f"none of the {len(database_file.sources)} sources for "
+            f"{database_file.filename} worked:\n  " + "\n  ".join(failures)
+        )
+
+    def _ensure_indexes(self, index_base, fasta_path, db_type, diamond_exe, label="",
+                        build_blast_indexes=True):
+        """Build the DIAMOND and/or BLAST+ indexes of a FASTA file."""
+        base_path = os.path.join(self.dbpath, index_base)
+        existing = os.listdir(self.dbpath)
+        name = label or index_base
+
+        if db_type == "protein":
+            # DIAMOND only understands protein databases.
+            if f"{index_base}.dmnd" not in existing:
+                if executable_available(diamond_exe):
+                    LOGGER.info("\nCreating %s DIAMOND index...", name)
+                    run_command(
+                        [
+                            diamond_exe,
+                            "makedb",
+                            "--in",
+                            fasta_path,
+                            "-d",
+                            base_path,
+                            "--quiet",
+                        ],
+                        description="diamond makedb",
+                        check=False,
+                    )
                 else:
-                    print("Warning: No .fasta file found in MEGARes archive!")
-                    return  # Skip MEGARes setup if no file found
-                
-                FileHandler.clean_up_files(current_files)
-            
-            print("")
-            # Create DIAMOND index
-            os.system(
-                f"{diamond_exe} makedb --in {os.path.join(self.dbpath, 'megares_v3.fasta')} "
-                f"-d {os.path.join(self.dbpath, 'megares_v3')} --quiet")
+                    LOGGER.warning(
+                        "DIAMOND was not found; skipping the %s DIAMOND index.", name
+                    )
 
-        # Check if MEGARes BLAST index exists
-        if ("megares_v3.fasta" in os.listdir(self.dbpath) and 
-            not any(f.startswith("megares_v3.n") for f in os.listdir(self.dbpath))):
-            print("\nCreating MEGARes BLAST index (nucleotide)...")
-            os.system(
-                f"{makeblastdb_exe} -in {os.path.join(self.dbpath, 'megares_v3.fasta')} "
-                f"-dbtype nucl -out {os.path.join(self.dbpath, 'megares_v3')}")
+        if not build_blast_indexes:
+            # A nucleotide database is unusable without BLAST, so its index is
+            # always built; protein databases are skipped when only DIAMOND runs.
+            if db_type == "protein":
+                LOGGER.debug("Skipping the %s BLAST index (BLAST is not in use).", name)
+                return
 
-    def _check_resfinder(self, diamond_exe):
-        """Check and download ResFinder database if needed"""
-        makeblastdb_exe = os.path.join(self.dppath, "makeblastdb.exe" if PanViTaConfig.is_windows() else "makeblastdb")
-        
-        if "resfinder.fasta" not in os.listdir(self.dbpath):
-            print("\nDownloading ResFinder database...")
-            url = "https://raw.githubusercontent.com/VictorCaricatte/DataBase-for-Bioinformatics/main/Database/Prokaryotes/Resistance/Resfinder/ForScripts/resfinder.fasta"
-            try:
-                resfinder = FileHandler.safe_download(url)
-                os.rename(resfinder, os.path.join(self.dbpath, "resfinder.fasta"))
-                print("ResFinder download complete.")
-                
-            except Exception as e:
-                print(f"Error downloading ResFinder: {e}")
+        blast_prefix = f"{index_base}.p" if db_type == "protein" else f"{index_base}.n"
+        if not any(f.startswith(blast_prefix) for f in existing):
+            makeblastdb = self._tool_path("makeblastdb")
+            if executable_available(makeblastdb):
+                LOGGER.info(
+                    "\nCreating %s BLAST index (%s)...",
+                    name,
+                    "protein" if db_type == "protein" else "nucleotide",
+                )
+                run_command(
+                    [
+                        makeblastdb,
+                        "-in",
+                        fasta_path,
+                        "-dbtype",
+                        "prot" if db_type == "protein" else "nucl",
+                        "-out",
+                        base_path,
+                    ],
+                    description="makeblastdb",
+                    check=False,
+                )
+            else:
+                LOGGER.warning(
+                    "makeblastdb was not found; skipping the %s BLAST index.", name
+                )
 
-        if ("resfinder.fasta" in os.listdir(self.dbpath) and 
-            not any(f.startswith("resfinder.n") for f in os.listdir(self.dbpath))):
-            print("\nCreating ResFinder BLAST index (Nucleotide)...")
-            os.system(
-                f"{makeblastdb_exe} -in {os.path.join(self.dbpath, 'resfinder.fasta')} "
-                f"-dbtype nucl -out {os.path.join(self.dbpath, 'resfinder')}")
-
-    def _check_argannot(self, diamond_exe):
-        """Check and download ARG-ANNOT database if needed"""
-        makeblastdb_exe = os.path.join(self.dppath, "makeblastdb.exe" if PanViTaConfig.is_windows() else "makeblastdb")
-        
-        if "argannot.fasta" not in os.listdir(self.dbpath):
-            print("\nDownloading ARG-ANNOT database...")
-            url = "https://raw.githubusercontent.com/VictorCaricatte/DataBase-for-Bioinformatics/main/Database/Prokaryotes/Resistance/ARG-ANNOT/ARG-ANNOT_AA_V6_July2019.fasta"
-            try:
-                argannot = FileHandler.safe_download(url)
-                os.rename(argannot, os.path.join(self.dbpath, "argannot.fasta"))
-                print("ARG-ANNOT download complete.")
-                
-                print("Creating ARG-ANNOT DIAMOND index...")
-                os.system(
-                    f"{diamond_exe} makedb --in {os.path.join(self.dbpath, 'argannot.fasta')} "
-                    f"-d {os.path.join(self.dbpath, 'argannot')} --quiet")
-            except Exception as e:
-                print(f"Error downloading ARG-ANNOT: {e}")
-
-        # BLAST Index check
-        if ("argannot.fasta" in os.listdir(self.dbpath) and 
-            not any(f.startswith("argannot.p") for f in os.listdir(self.dbpath))):
-            print("\nCreating ARG-ANNOT BLAST index...")
-            os.system(
-                f"{makeblastdb_exe} -in {os.path.join(self.dbpath, 'argannot.fasta')} "
-                f"-dbtype prot -out {os.path.join(self.dbpath, 'argannot')}")
-
-    def _check_victors(self, diamond_exe):
-        """Check and download Victors database if needed"""
-        makeblastdb_exe = os.path.join(self.dppath, "makeblastdb.exe" if PanViTaConfig.is_windows() else "makeblastdb")
-        
-        prot_path = os.path.join(self.dbpath, "victorsprotein.fasta")
-        gene_path = os.path.join(self.dbpath, "victorsgene.fasta")
-        
-        # Download both files se eles não existirem
-        if not os.path.exists(prot_path) or not os.path.exists(gene_path):
-            print("\nDownloading Victors database...")
-            url_protein = "https://raw.githubusercontent.com/VictorCaricatte/DataBase-for-Bioinformatics/main/Database/Prokaryotes/Virulance/Victors/victorsprotein.fasta"
-            url_gene = "https://raw.githubusercontent.com/VictorCaricatte/DataBase-for-Bioinformatics/main/Database/Prokaryotes/Virulance/Victors/victorsgene.fasta"
-            
-            try:
-                prot = FileHandler.safe_download(url_protein)
-                os.rename(prot, prot_path)
-                
-                gene = FileHandler.safe_download(url_gene)
-                os.rename(gene, gene_path)
-                print("Victors download complete.")
-                    
-            except Exception as e:
-                print(f"Error downloading Victors: {e}")
-
-        # SEMPRE verifica e concerta o arquivo antes de criar qualquer index
-        
-        # DIAMOND Index check (Protein)
-        if (os.path.exists(prot_path) and "victors.dmnd" not in os.listdir(self.dbpath)):
-            self._fix_fasta_headers(prot_path)
-            print("Creating Victors DIAMOND index (Protein)...")
-            os.system(
-                f"{diamond_exe} makedb --in {prot_path} "
-                f"-d {os.path.join(self.dbpath, 'victors')} --quiet")
-
-        # BLAST Index check (Protein)
-        if (os.path.exists(prot_path) and not any(f.startswith("victors.p") for f in os.listdir(self.dbpath))):
-            self._fix_fasta_headers(prot_path)
-            print("\nCreating Victors BLAST index (Protein)...")
-            os.system(
-                f"{makeblastdb_exe} -in {prot_path} "
-                f"-dbtype prot -out {os.path.join(self.dbpath, 'victors')}")
-
-        # BLAST Index check (Nucleotide)
-        if (os.path.exists(gene_path) and not any(f.startswith("victors_nucl.n") for f in os.listdir(self.dbpath))):
-            self._fix_fasta_headers(gene_path)
-            print("\nCreating Victors BLAST index (Nucleotide)...")
-            os.system(
-                f"{makeblastdb_exe} -in {gene_path} "
-                f"-dbtype nucl -out {os.path.join(self.dbpath, 'victors_nucl')}")
+    # Custom database
 
     def _check_custom(self, diamond_exe, custom_path):
-        """Check and index user Custom database"""
-        makeblastdb_exe = os.path.join(self.dppath, "makeblastdb.exe" if PanViTaConfig.is_windows() else "makeblastdb")
-        
+        """Copy and index the user provided FASTA database."""
         if not os.path.exists(custom_path):
-            print(f"Error: Custom database file not found at {custom_path}")
-            exit(1)
-            
-        print(f"\nProcessing Custom database: {custom_path}")
-        
-        dest_path = os.path.join(self.dbpath, "custom.fasta")
-        
+            LOGGER.error("Custom database file not found at %s", custom_path)
+            raise SystemExit(1)
+
+        LOGGER.info("\nProcessing Custom database: %s", custom_path)
+        destination = os.path.join(self.dbpath, "custom.fasta")
+
         try:
-            shutil.copy2(custom_path, dest_path)
-            
-            print("Creating Custom DIAMOND index...")
-            os.system(
-                f"{diamond_exe} makedb --in {dest_path} "
-                f"-d {os.path.join(self.dbpath, 'custom')} --quiet")
-            
-            print("Creating Custom BLAST index...")
-            os.system(
-                f"{makeblastdb_exe} -in {dest_path} "
-                f"-dbtype prot -out {os.path.join(self.dbpath, 'custom')}")
-                
-        except Exception as e:
-            print(f"Error processing custom database: {e}")
+            shutil.copy2(custom_path, destination)
+        except OSError as exc:
+            LOGGER.error("Could not copy the custom database: %s", exc)
+            return
+
+        # A user supplied file may be re-used across runs: drop stale indexes so
+        # the new content is really the one being searched.
+        for stale in os.listdir(self.dbpath):
+            if stale.startswith("custom.") and not stale.endswith(".fasta"):
+                try:
+                    os.remove(os.path.join(self.dbpath, stale))
+                except OSError:
+                    pass
+
+        self._ensure_indexes("custom", destination, "protein", diamond_exe, "Custom")
