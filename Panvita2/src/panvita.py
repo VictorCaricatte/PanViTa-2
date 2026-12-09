@@ -14,7 +14,13 @@
 import concurrent.futures
 import os
 import shutil
+import sys
 from datetime import datetime
+
+if __package__ in (None, ""):
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    __package__ = os.path.basename(os.path.dirname(os.path.abspath(__file__)))
+    __spec__ = None
 
 import pandas as pd
 
