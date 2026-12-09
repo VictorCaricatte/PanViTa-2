@@ -419,10 +419,8 @@ def parse_args(argv=None, parser=None):
 
     return options
 
-
-# ---------------------------------------------------------------------------
 # Process wide access to the parsed options
-# ---------------------------------------------------------------------------
+
 # Modules such as visualization.py need a handful of user choices (output
 # format, thresholds). Instead of reaching into sys.argv they ask for the
 # options object stored here by panvita.py. Tests can inject their own with
